@@ -74,6 +74,42 @@ Des caméras de surveillance extérieures sont reliées au réseau local du site
 
 Les imprimantes sont partagées par [Impression](services.md#quotidien), recto sur Bruxelles (<RepositoryReference path="services/impression" />) : on imprime et numérise depuis le navigateur, et les ordinateurs et téléphones du réseau local la trouvent d’eux-mêmes (AirPrint, Mopria), sans pilote. CUPS, derrière recto, détient les pilotes ; les imprimantes s’ajoutent depuis la page Imprimantes de recto. La connexion passe par [Zitadel](authentification.md#services).
 
+Les scanners ne se découvrent pas depuis le conteneur de recto : sane-airscan cherche les scanners eSCL avec un démon Avahi, que le conteneur n’a pas. Ils sont donc listés par adresse dans `impression_scanners` (`vault/impression/vault.yml`, pour garder leurs adresses hors du dépôt public), et le déploiement les écrit dans le `airscan.conf` de recto :
+
+```yaml
+impression_scanners:
+  - name: Madrid # le nom affiché sur la page Numériser
+    address: http://<adresse>:80/WDP/SCAN
+    protocol: WSD # ou eSCL
+```
+
+Pour un scanner eSCL, l’adresse est en général `http://<adresse>/eSCL` : `curl http://<adresse>/eSCL/ScannerCapabilities` renvoie alors du XML. Pour un scanner WSD, ce n’est pas l’adresse de l’appareil (`/WSD/DEVICE`), mais celle de son service de numérisation, que l’appareil donne dans sa description :
+
+::: details Lire l’adresse du service de numérisation WSD
+
+Sur Bruxelles, demander la description de l’appareil, puis garder le service de type `wscn:ScannerServiceType` :
+
+```bash
+curl -s -H 'Content-Type: application/soap+xml' --data-binary @- http://<adresse>:80/WSD/DEVICE <<'EOF' | grep -o '<wsdp:Hosted>.*</wsdp:Hosted>' | sed 's#</wsdp:Hosted>#&\n#g'
+<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing">
+<soap:Header>
+<wsa:To>urn:uuid:<identifiant de l’appareil></wsa:To>
+<wsa:Action>http://schemas.xmlsoap.org/ws/2004/09/transfer/Get</wsa:Action>
+<wsa:MessageID>urn:uuid:0f6a3c2e-5b1d-4c47-9a51-2f7e8d4b6a10</wsa:MessageID>
+<wsa:ReplyTo><wsa:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:Address></wsa:ReplyTo>
+</soap:Header>
+<soap:Body/>
+</soap:Envelope>
+EOF
+```
+
+L’adresse de l’appareil (`/WSD/DEVICE`) et son identifiant (`urn:uuid:…`) viennent de sa réponse WS-Discovery, une sonde `Probe` envoyée en UDP sur son port 3702.
+
+:::
+
+Avant de déployer, on vérifie un scanner depuis le dossier `Impression` de Bruxelles, dans un conteneur jetable de l’image de recto, avec un `airscan.conf` de test : `scanimage -d 'airscan:w0:<nom>' -A` doit lister ses options (résolution, mode, source). `scanimage -L` ne suffit pas : il liste les scanners du fichier sans les contacter. Après le déploiement, `docker compose exec recto scanimage -L` les liste.
+
 ### Madrid
 
 Imprimante à jet d’encre pour les impressions occasionnelles.
