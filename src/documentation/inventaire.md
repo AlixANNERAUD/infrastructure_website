@@ -74,7 +74,7 @@ Des caméras de surveillance extérieures sont reliées au réseau local du site
 
 Les imprimantes sont partagées par [Impression](services.md#quotidien), recto sur Bruxelles (<RepositoryReference path="services/impression" />) : on imprime et numérise depuis le navigateur, et les ordinateurs et téléphones du réseau local la trouvent d’eux-mêmes (AirPrint, Mopria), sans pilote. CUPS, derrière recto, détient les pilotes ; les imprimantes s’ajoutent depuis la page Imprimantes de recto. La connexion passe par [Zitadel](authentification.md#services).
 
-Les scanners ne se découvrent pas depuis le conteneur de recto : sane-airscan cherche les scanners eSCL avec un démon Avahi, que le conteneur n’a pas. Ils sont donc listés par adresse dans `impression_scanners` (`vault/impression/vault.yml`, pour garder leurs adresses hors du dépôt public), et le déploiement les écrit dans le `airscan.conf` de recto :
+Les scanners ne se découvrent pas depuis le conteneur de recto : sane-airscan cherche les scanners eSCL avec un démon Avahi, que le conteneur n’a pas, et sa découverte WS-Discovery n’a pas trouvé le scanner WSD de Madrid. Ils sont donc listés par adresse dans `impression_scanners` (`vault/impression/vault.yml`, pour garder leurs adresses hors du dépôt public), et le déploiement les écrit dans le `airscan.conf` de recto :
 
 ```yaml
 impression_scanners:
