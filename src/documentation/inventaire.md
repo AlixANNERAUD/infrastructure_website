@@ -36,13 +36,15 @@ Home Assistant y fonctionne dans un conteneur Docker (<RepositoryReference path=
 
 ### Luxembourg
 
-Ce serveur est hébergé sur Oracle Cloud Infrastructure (OCI) et sert aux services nécessitant une haute disponibilité et un accès externe.
+Ce serveur est hébergé sur Oracle Cloud Infrastructure (OCI, région `eu-frankfurt-1`) et sert aux services nécessitant une haute disponibilité et un accès externe, dont la boutique Mini Train Store.
 
 - Système d’exploitation : Ubuntu 24.04 LTS
-- Modèle : Instance Oracle Cloud
-- Processeur : ARM Ampere A1 (4 cœurs)
-- Mémoire : 24 Go
+- Modèle : Instance Oracle Cloud, offre gratuite (Always Free)
+- Processeur : ARM Ampere A1, architecture `aarch64` (2 cœurs)
+- Mémoire : 12 Go, sans swap
 - Stockage : 200 Go
+
+En juin 2026, Oracle a réduit l’offre gratuite Ampere A1 de 4 cœurs et 24 Go à 2 cœurs et 12 Go par compte, appliquée depuis le 18 août 2026. Les services de Luxembourg se partagent donc 12 Go : chaque conteneur de la boutique a une limite de mémoire (voir [Assistants IA](assistants.md#boutique-memoire)). Toute image déployée sur Luxembourg doit exister pour `linux/arm64`.
 
 ### Pristina
 
