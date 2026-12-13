@@ -106,7 +106,8 @@ Mise en place, une fois :
 La boutique Mini Train Store (<RepositoryReference path="services/boutique" />, [Vendure](https://vendure.io/)) tourne sur Luxembourg, pour l’instant sur un site de test privé, `test.minitrainstore.fr`. Son serveur Vendure contient un serveur MCP (`/mcp/admin`) : il donne à l’agent les outils de gestion de la boutique (annonces, commandes à expédier, clients en lecture), sans conteneur de plus. Les outils et leurs garde-fous sont décrits dans le dépôt de la boutique (`docs/conception/12-mcp.md`).
 
 - **Adresse à part :** le serveur MCP et son OAuth ne sont servis qu’à l’adresse `mcp.test.minitrainstore.fr`, accessible uniquement depuis le réseau local ou le VPN. Elle mène au serveur Vendure entier : c’est l’émetteur OAuth (ses `/.well-known/…` y sont), et la page de consentement du Dashboard s’y ouvre. Sur `test.minitrainstore.fr`, `/mcp` et `/.well-known/oauth-*` ne mènent jamais au serveur ; la CI le vérifie.
-- **MCPHub :** il tourne sur Bruxelles et rejoint cette adresse par le VPN, que la liste d’accès interne accepte. Un conteneur de Luxembourg, lui, repasse par Traefik depuis une adresse Docker (`172.16.0.0/12`), refusée par la liste d’accès interne : une seconde route, réservée à ces adresses, le laisse passer ; l’OAuth protège toujours le serveur MCP. L’optimiseur d’images du site (`/_next/image`) va chercher les photos de cette façon, à l’adresse du site : une route `/assets` réservée aux conteneurs de l’hôte le laisse passer, et le reste du site garde la liste d’accès.
+- **MCPHub :** il tourne sur Bruxelles et rejoint cette adresse par le VPN, que la liste d’accès interne accepte. Aucun conteneur de Luxembourg n’appelle le serveur MCP.
+- **Images du site :** l’optimiseur d’images (`/_next/image`) va chercher les photos à l’adresse du site. Il repasse donc par Traefik depuis une adresse Docker (`172.16.0.0/12`), refusée par la liste d’accès interne : une route `/assets` réservée aux conteneurs de l’hôte le laisse passer, et le reste du site garde la liste d’accès.
 - **Images :** Luxembourg est un serveur ARM (`aarch64`). Les images de la boutique, figées sur une étiquette `sha-<commit>`, doivent exister pour `linux/arm64` ; sinon le déploiement échoue au démarrage de la pile.
 - **Sauvegarde :** chaque nuit, la base et les fichiers partent vers Bruxelles (voir [Sauvegardes](sauvegardes.md#boutique)).
 - **Droits :** l’agent agit avec les droits du compte qui approuve la connexion. On approuve donc avec le compte dédié à l’agent (rôle « Agent LLM » : pas de suppression, pas de paramètres, pas d’étiquette Mondial Relay), jamais avec le compte SuperAdmin.
@@ -191,17 +192,17 @@ Les e-mails restent coupés tant que `SMTP_HOST` est vide : l’import n’écri
 
 ### 🧮 Mémoire {#boutique-memoire}
 
-Luxembourg a 12 Go de mémoire, sans swap, partagés avec ses autres services ; avant la boutique, environ 6,6 Go restaient disponibles. Chaque conteneur de la boutique a donc une limite, d’environ deux fois son pic mesuré sur Bruxelles (14 jours, novembre et décembre 2026). Node.js reçoit une taille de tas inférieure à sa limite (`NODE_OPTIONS`) : il libère de la mémoire avant que le noyau ne tue le conteneur. PostgreSQL garde ses réglages par défaut (`shared_buffers` 128 Mo, `max_connections` 100), déjà faits pour un petit serveur.
+Luxembourg a 12 Go de mémoire, sans swap, partagés avec ses autres services ; avant la boutique, environ 6,6 Go restaient disponibles. Chaque conteneur de la boutique a donc une limite, d’au moins une fois et demie son pic mesuré sur Bruxelles (14 jours, novembre et décembre 2026). Node.js reçoit une taille de tas inférieure à sa limite (`NODE_OPTIONS`) : il libère de la mémoire avant que le noyau ne tue le conteneur. Le `worker` a plus de marge, car il génère les factures PDF avec Chromium, et l’image `storefront` lance deux processus Node.js, qui reçoivent chacun la même taille de tas. PostgreSQL garde ses réglages par défaut (`shared_buffers` 128 Mo, `max_connections` 100), déjà faits pour un petit serveur.
 
 | Conteneur              | Pic mesuré | Limite  | Tas Node.js |
 | ---------------------- | ---------- | ------- | ----------- |
 | `postgres`             | 186 Mio    | 512 Mio | -           |
 | `server`               | 430 Mio    | 1 Gio   | 512 Mio     |
-| `worker`               | 319 Mio    | 768 Mio | 512 Mio     |
-| `storefront`           | 684 Mio    | 1 Gio   | 768 Mio     |
+| `worker`               | 319 Mio    | 1 Gio   | 512 Mio     |
+| `storefront`           | 684 Mio    | 1 Gio   | 512 Mio     |
 | `restic` (chaque nuit) | -          | 512 Mio | -           |
 
-Au total, la boutique peut prendre jusqu’à 3,3 Gio en continu, 3,8 Gio pendant la sauvegarde ; en temps normal, elle en utilise environ 1 Gio.
+Au total, la boutique peut prendre jusqu’à 3,5 Gio en continu, 4 Gio pendant la sauvegarde ; en temps normal, elle en utilise environ 1 Gio.
 
 ### 🚚 Déménagement de Bruxelles vers Luxembourg {#boutique-demenagement}
 
@@ -210,7 +211,7 @@ La boutique a d’abord tourné sur Bruxelles. Elle va sur Luxembourg pour ne pl
 Avant de commencer :
 
 - les étiquettes `sha-<commit>` de `compose.yml` existent pour `linux/arm64` : `docker buildx imagetools inspect ghcr.io/minitrainstore/server:<étiquette>` doit lister `linux/arm64` (de même pour `storefront`) ;
-- les coffres contiennent `boutique_restic_password` et `depot_sauvegardes_password`, et le dépôt des sauvegardes est déployé (voir [Sauvegardes](sauvegardes.md#boutique-mise-en-place)).
+- les coffres contiennent `boutique_restic_password` et `depot_sauvegardes_password`, le jeu de données `Depot_sauvegardes` et son quota existent, et le dépôt des sauvegardes est déployé (voir [Sauvegardes](sauvegardes.md#boutique-mise-en-place)).
 
 Étapes :
 
@@ -222,14 +223,17 @@ Avant de commencer :
    LUX=<utilisateur>@local.luxembourg.anneraud.fr
    ANCIEN=/mnt/Donnees/Applications_chiffrees/Boutique
    ssh "$LUX" mkdir -p boutique-migration
-   ssh "$BXL" sudo docker compose -f "$ANCIEN/compose.yml" exec -T postgres      pg_dump -U boutique -d boutique -Fc --no-owner --no-privileges      | ssh "$LUX" 'cat > boutique-migration/boutique.dump'
-   ssh "$BXL" sudo tar -C "$ANCIEN" -cf - Assets Assets_originals Invoices Labels      | ssh "$LUX" tar -C boutique-migration -xf -
+   ssh "$BXL" sudo docker compose -f "$ANCIEN/compose.yml" exec -T postgres \
+     pg_dump -U boutique -d boutique -Fc --no-owner --no-privileges \
+     | ssh "$LUX" 'cat > boutique-migration/boutique.dump'
+   ssh "$BXL" sudo tar -C "$ANCIEN" -cf - Assets Assets_originals Invoices Labels \
+     | ssh "$LUX" tar -C boutique-migration -xf -
    ```
 
    Ces commandes supposent `sudo` sans mot de passe pour le compte administrateur de Bruxelles. Sinon, faire l’export et l’archive dans une session `ssh` ouverte sur Bruxelles, puis copier les fichiers avec `rsync`.
 
-3. **Arrêter la base sur Bruxelles :** `ssh "$BXL" sudo docker compose -f "$ANCIEN/compose.yml" stop`. Ne rien supprimer : ce dossier sert au retour arrière.
-4. **Déployer sur Luxembourg :** `mise deploy services/boutique/deploy.yml`. La pile démarre sur une base vide, et `test.minitrainstore.fr` et `mcp.test.minitrainstore.fr` pointent désormais vers Luxembourg.
+3. **Arrêter la base sur Bruxelles :** `ssh "$BXL" sudo docker compose -f "$ANCIEN/compose.yml" stop`. Dans Databasus, désactiver la sauvegarde de la base `boutique`, qui échouerait désormais. Ne rien supprimer : ce dossier sert au retour arrière.
+4. **Déployer sur Luxembourg :** `mise deploy services/boutique/deploy.yml`. La pile démarre sur une base vide, et `test.minitrainstore.fr` et `mcp.test.minitrainstore.fr` pointent désormais vers Luxembourg. Lancer aussi `mise deploy services/deploiement/configuration.yml`, pour que Semaphore reçoive le nouveau playbook.
 5. **Restaurer**, sur Luxembourg (remplacer `<dossier personnel>` par le résultat de `echo ~`). Les secrets n’ont pas changé : les sessions et les connexions MCP de la base restent valables, et la configuration initiale y est déjà.
 
    ```bash
@@ -252,8 +256,8 @@ Avant de commencer :
    ```
 
 6. **Vérifier :** l’accueil, une fiche produit avec ses photos (elles passent par l’optimiseur d’images), le Dashboard et ses commandes, et dans MCPHub un appel d’outil du serveur de la boutique. Puis une première sauvegarde : `sudo systemctl start boutique-sauvegarde.service`, et son résultat dans `/opt/boutique/Sauvegarde/logs/` (voir [Sauvegardes](sauvegardes.md#boutique-exploitation)).
-7. **Nettoyer :** `rm -r ~/boutique-migration ~/restaurer-boutique.sh` sur Luxembourg. Sur Bruxelles, la pile arrêtée reste en place pour le retour arrière (`restart: unless-stopped` la laisse arrêtée après un redémarrage). Quand Luxembourg a fait ses preuves, supprimer le dossier `Boutique` de Bruxelles et retirer la base `boutique` de l’outil de sauvegarde des bases.
+7. **Nettoyer :** `rm -r ~/boutique-migration ~/restaurer-boutique.sh` sur Luxembourg. Sur Bruxelles, la pile arrêtée reste en place pour le retour arrière (`restart: unless-stopped` la laisse arrêtée après un redémarrage). Quand Luxembourg a fait ses preuves, supprimer le dossier `Boutique` de Bruxelles et la tâche désactivée de Databasus.
 
-Retour arrière, tant que Bruxelles garde la pile : arrêter celle de Luxembourg (`sudo docker compose -f /opt/boutique/compose.yml stop`), redémarrer celle de Bruxelles (`docker compose … up -d` dans son dossier), et refaire pointer les deux noms vers `local.bruxelles.anneraud.fr` chez Cloudflare. Ce qui a changé sur Luxembourg entre-temps ne revient pas sur Bruxelles, sauf à refaire les étapes 2 et 5 dans l’autre sens. Le prochain déploiement de la boutique repointe les noms vers l’hôte de son groupe dans l’inventaire.
+Retour arrière, tant que Bruxelles garde la pile : sur Luxembourg, couper la sauvegarde (`sudo systemctl disable --now boutique-sauvegarde.timer`) et arrêter la pile (`sudo docker compose -f /opt/boutique/compose.yml stop`) ; redémarrer celle de Bruxelles (`docker compose … up -d` dans son dossier), réactiver sa sauvegarde dans Databasus, et refaire pointer les deux noms vers `local.bruxelles.anneraud.fr` chez Cloudflare. Ce qui a changé sur Luxembourg entre-temps ne revient pas sur Bruxelles, sauf à refaire les étapes 2 et 5 dans l’autre sens. Le prochain déploiement de la boutique repointe les noms vers l’hôte de son groupe dans l’inventaire.
 
 La production (`www.minitrainstore.fr`, aujourd’hui Odoo sur Bruxelles) basculera plus tard, dans une demande de fusion à part : adresses du serveur et du site, route de `www` derrière Cloudflare sur Luxembourg (avec la restriction aux adresses de Cloudflare, qui n’existe encore que sur Bruxelles), puis les enregistrements de <RepositoryReference path="dns/minitrainstore.yml" /> vers `global.luxembourg.anneraud.fr`.
