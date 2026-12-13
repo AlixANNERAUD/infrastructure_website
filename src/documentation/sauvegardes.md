@@ -98,7 +98,8 @@ Luxembourg ne sauvegarde que la boutique Mini Train Store (<RepositoryReference 
 - **Ce qui est copié :** la base PostgreSQL de la boutique, exportée en SQL par `pg_dump`, et ses fichiers : photos (`Assets`), originaux des photos (`Assets_originals`), factures (`Invoices`) et étiquettes d’expédition (`Labels`). Le reste de `/opt/boutique` se recrée par un déploiement.
 - **Déroulement :** à 22 h 30 UTC, un minuteur systemd de Luxembourg (`boutique-sauvegarde.timer`) lance `sauvegarde.sh` dans le dossier de la boutique. Il exporte la base dans `Sauvegarde/Base`, puis lance le conteneur `restic` de la pile, qui lit l’export et les fichiers en lecture seule. Un export raté ne remplace jamais le précédent. L’heure laisse la copie finir avant l’instantané de Bruxelles vers Google Drive (1 h 30, heure de Paris), en hiver comme en été.
 - **Envoi :** restic chiffre les données sur Luxembourg avec son propre mot de passe, puis les envoie à `https://sauvegardes.bruxelles.anneraud.fr/luxembourg/boutique/`, par le VPN. Sur Bruxelles, rclone (`rclone serve restic --append-only --private-repos`) refuse toute suppression, sauf les verrous d’une exécution interrompue, et ne montre à Luxembourg que les dépôts sous `/luxembourg/`. La route n’accepte que le réseau local et le VPN.
-- **Copies suivantes :** le dépôt est dans `Applications_chiffrees/Depot_sauvegardes` sur Bruxelles. Il suit donc ce jeu de données : instantanés ZFS, réplications vers Paris et Pristina, et copie chiffrée vers Google Drive.
+- **Copies suivantes :** le dépôt est dans `Applications_chiffrees/Depot_sauvegardes` sur Bruxelles, un jeu de données enfant d’`Applications_chiffrees` avec son propre quota. La copie chiffrée vers Google Drive prend les enfants avec leur parent. Les instantanés ZFS et les réplications vers Paris et Pristina le prennent si leurs tâches TrueNAS sont récursives.
+- **Taille :** Luxembourg ne peut rien effacer, mais peut remplir le dépôt. Le quota du jeu de données est la seule limite : sans lui, un client compromis pourrait remplir le pool.
 - **Historique :** Luxembourg ne peut pas oublier d’anciens instantanés, donc le dépôt garde tout l’historique. Les exports SQL se dédupliquent d’une nuit à l’autre ; le dépôt ne grossit que des nouvelles données. Le tri des anciens instantanés, s’il devient utile, se fait à la main depuis Bruxelles (voir ci-dessous).
 - **Vérification et supervision :** le dimanche, restic relit 5 % du dépôt. Chaque passage écrit son résultat pour `node_exporter`, avec l’étiquette `sauvegarde="boutique"`. Les alertes de Vigie « Backup failed » et « Backup stale » (plus de 36 heures) s’appliquent à cette sauvegarde comme à celle de Google Drive (voir [Supervision](supervision.md#alertes)). Les journaux sont dans `Sauvegarde/logs/` du dossier de la boutique.
 
@@ -107,7 +108,8 @@ Luxembourg ne sauvegarde que la boutique Mini Train Store (<RepositoryReference 
 Une fois :
 
 1. **Coffres :** `depot_sauvegardes_password` dans `vault/depot_sauvegardes/vault.yml` (`openssl rand -hex 32`, lettres et chiffres seulement), lu par les deux playbooks, et `boutique_restic_password` dans `vault/boutique/vault.yml` (`openssl rand -base64 32`). **Garder une copie de `boutique_restic_password` hors de Luxembourg et de Bruxelles** : sans lui, le dépôt est illisible.
-2. **Déploiement**, dans l’ordre : `mise deploy services/depot_sauvegardes/deploy.yml` (Bruxelles), `mise deploy services/boutique/deploy.yml` (Luxembourg, crée le minuteur) et `mise deploy services/vigie/deploy.yml` (alertes). Le premier passage crée le dépôt.
+2. **Jeu de données avec quota**, à la main, avant le premier déploiement (le dépôt Infrastructure ne gère aucun jeu de données) : dans TrueNAS, **Datasets**, choisir `Donnees/Applications_chiffrees`, **Add Dataset**, nom `Depot_sauvegardes`, préréglage **Generic**, chiffrement hérité, et un quota pour ce jeu de données (par exemple 50 Gio, à ajuster à la taille de la boutique). Vérifier que les tâches d’instantanés et de réplication d’`Applications_chiffrees` sont récursives.
+3. **Déploiement**, dans l’ordre : `mise deploy services/depot_sauvegardes/deploy.yml` (Bruxelles), `mise deploy services/boutique/deploy.yml` (Luxembourg, crée le minuteur), `mise deploy services/vigie/deploy.yml` (alertes) et `mise deploy services/deploiement/configuration.yml` (ajoute le nouveau playbook à [Semaphore](deploiement.md#semaphore)). Le premier passage crée le dépôt.
 
 ### Exploitation {#boutique-exploitation}
 
@@ -126,9 +128,65 @@ sudo docker compose -f /opt/boutique/compose.yml run --rm -v /opt/boutique/Resta
   restic restore latest --include /source/Base --target /restore
 ```
 
-Dans le dépôt, les chemins sont `/source/Base/boutique.sql`, `/source/Assets`, `/source/Assets_originals`, `/source/Invoices` et `/source/Labels`. L’export se recharge dans une base vide avec `psql -U boutique -d boutique < boutique.sql`.
+Dans le dépôt, les chemins sont `/source/Base/boutique.sql`, `/source/Assets`, `/source/Assets_originals`, `/source/Invoices` et `/source/Labels`.
 
-Sans Luxembourg, restic lit le même dépôt directement sur Bruxelles, avec `boutique_restic_password` : `sudo docker run --rm -it -v /mnt/Donnees/Applications_chiffrees/Depot_sauvegardes/Depots/luxembourg/boutique:/depot restic/restic:0.20.0 -r /depot snapshots`. C’est aussi depuis Bruxelles que l’on peut trier l’historique (`forget --prune`), avec le dépôt monté en écriture.
+#### Restaurer la base {#boutique-restaurer-base}
+
+La commande ci-dessus place l’export dans `/opt/boutique/Restauration/source/Base/boutique.sql`. Elle remplace ensuite toute la base par cet export :
+
+```bash
+sudo docker compose -f /opt/boutique/compose.yml stop server worker storefront
+sudo docker compose -f /opt/boutique/compose.yml exec -T postgres dropdb -U boutique --if-exists --force boutique
+sudo docker compose -f /opt/boutique/compose.yml exec -T postgres createdb -U boutique boutique
+# Le fichier n’est lisible que par root : la redirection doit se faire sous sudo
+sudo sh -c 'docker compose -f /opt/boutique/compose.yml exec -T postgres psql -v ON_ERROR_STOP=1 -q -U boutique -d boutique < /opt/boutique/Restauration/source/Base/boutique.sql'
+sudo docker compose -f /opt/boutique/compose.yml up -d
+```
+
+#### Restaurer les fichiers {#boutique-restaurer-fichiers}
+
+Les fichiers appartiennent à l’utilisateur `1000`, et le conteneur `restic` n’a aucune capacité pour changer un propriétaire : sans `CHOWN` et `FOWNER`, la restauration échoue avec `lchown: operation not permitted`. Les commandes de cette section n’ont pas été testées sur l’hôte.
+
+Pour extraire les fichiers dans `/opt/boutique/Restauration`, un dossier vide :
+
+```bash
+sudo docker compose -f /opt/boutique/compose.yml run --rm --cap-add CHOWN --cap-add FOWNER \
+  -v /opt/boutique/Restauration:/restore \
+  restic restore latest --include /source/Assets --include /source/Assets_originals \
+  --include /source/Invoices --include /source/Labels --target /restore
+```
+
+Pour restaurer par-dessus un dossier existant, par exemple `Assets`, ajouter `DAC_OVERRIDE`, qui permet d’écrire dans les dossiers de l’utilisateur `1000`. Les fichiers présents dans le dossier mais absents de la sauvegarde restent en place :
+
+```bash
+sudo docker compose -f /opt/boutique/compose.yml stop server worker storefront
+sudo docker compose -f /opt/boutique/compose.yml run --rm --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE \
+  -v /opt/boutique/Assets:/restore \
+  restic restore latest:/source/Assets --target /restore
+sudo docker compose -f /opt/boutique/compose.yml up -d
+```
+
+Après la restauration, supprimer la copie de travail : `sudo rm -r /opt/boutique/Restauration`.
+
+#### Depuis Bruxelles {#boutique-bruxelles}
+
+Sans Luxembourg, restic lit le même dépôt directement sur Bruxelles, avec `boutique_restic_password`. C’est aussi depuis Bruxelles que l’on trie l’historique (`forget --prune`), avec le dépôt monté en écriture.
+
+::: warning Toujours sous l’utilisateur de rclone
+Ajouter `--user 65534:65534` à `docker run` et `--no-cache` à restic, pour toute commande. Lancé en root, restic écrit des fichiers `root:root` en mode `440`, que rclone ne peut pas lire : le `restic check` suivant de Luxembourg signale alors un index endommagé. Pour réparer : `sudo chown -R 65534:65534 /mnt/Donnees/Applications_chiffrees/Depot_sauvegardes/Depots`.
+:::
+
+```bash
+DEPOT=/mnt/Donnees/Applications_chiffrees/Depot_sauvegardes/Depots/luxembourg/boutique
+sudo docker run --rm -it --user 65534:65534 -v "$DEPOT:/depot" restic/restic:0.20.0 -r /depot --no-cache snapshots
+```
+
+Avant tout tri, lire la liste des instantanés. Un Luxembourg compromis ne peut rien effacer, mais peut ajouter des instantanés, datés comme il veut, y compris dans le futur. Une règle qui compte les instantanés (`--keep-last`, `--keep-daily`…) garderait alors les faux et supprimerait les vrais. Utiliser seulement les règles de durée `--keep-within*`, qui ignorent les instantanés datés dans le futur. Leur durée se compte à partir de l’instantané le plus récent : des instantanés suspects se traitent avant le tri. Par exemple :
+
+```bash
+sudo docker run --rm -it --user 65534:65534 -v "$DEPOT:/depot" restic/restic:0.20.0 -r /depot --no-cache \
+  forget --keep-within-daily 30d --keep-within-weekly 3m --keep-within-monthly 2y --prune
+```
 
 ## ♻️ Reprise et restauration {#restauration}
 
