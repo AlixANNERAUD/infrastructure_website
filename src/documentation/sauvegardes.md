@@ -7,7 +7,8 @@ Cette page décrit où sont copiées les données, à quelle fréquence, comment
 | Cible                           | Fréquence   | Rétention                    | Méthode            |
 | ------------------------------- | ----------- | ---------------------------- | ------------------ |
 | Bruxelles - `Donnees`           | Quotidienne | 15 jours                     | Snapshots ZFS      |
-| Luxembourg                      | En cours    | À définir                    | -                  |
+| Luxembourg - boutique           | Quotidienne | Tout l’historique            | Instantanés restic |
+| Luxembourg - autres services    | -           | Aucune sauvegarde            | -                  |
 | Hetzner storage box - `Donnees` | Quotidienne | 10 jours                     | Snapshots          |
 | Pristina - `Donnees`            | Quotidienne | 15 jours                     | Snapshots ZFS      |
 | Paris - `Donnees`               | Quotidienne | 15 jours                     | Snapshots ZFS      |
@@ -46,7 +47,7 @@ Cette répartition améliore la reprise après sinistre, mais ne garantit pas la
 | Bruxelles - `Donnees`    | Paris - `Donnees`     | ZFS send/receive (incrémental) via SSH  |
 | Bruxelles - `Donnees`    | Pristina - `Donnees`  | ZFS send/receive (incrémental) via SSH  |
 | Bruxelles - `Donnees`    | Hetzner storage box   | rclone (chiffrement côté client)        |
-| Luxembourg - `/opt`      | Bruxelles - `Donnees` | rclone (Sauvegarde fichiers)            |
+| Luxembourg - boutique    | Bruxelles - `Donnees` | restic, en ajout seul, par le VPN       |
 | Bruxelles - jeux choisis | Google Drive          | restic par rclone (chiffré, dédupliqué) |
 | Clients (Nextcloud)      | Bruxelles - `Donnees` | WebDAV                                  |
 
@@ -90,6 +91,45 @@ sudo docker compose run --rm --cap-add CHOWN --cap-add FOWNER -v /mnt/Donnees/Te
 
 Dans le dépôt, les chemins sont `/source/<jeu de données sans Donnees/>`. Sans Bruxelles, restic et rclone lisent le même dépôt depuis n’importe quel poste, avec le même client OAuth, le même jeton et le même mot de passe (`restic -r rclone:sauvegarde:Sauvegardes/Bruxelles`).
 
+## 🚂 Boutique de Luxembourg vers Bruxelles {#boutique}
+
+Luxembourg ne sauvegarde que la boutique Mini Train Store (<RepositoryReference path="services/boutique" />). Chaque nuit, il envoie sa base et ses fichiers à Bruxelles, dans un dépôt [restic](https://restic.net/) que Luxembourg peut compléter mais jamais effacer (<RepositoryReference path="services/depot_sauvegardes" />). Un attaquant qui prendrait la main sur Luxembourg, joignable depuis Internet, ne pourrait donc pas détruire les sauvegardes.
+
+- **Ce qui est copié :** la base PostgreSQL de la boutique, exportée en SQL par `pg_dump`, et ses fichiers : photos (`Assets`), originaux des photos (`Assets_originals`), factures (`Invoices`) et étiquettes d’expédition (`Labels`). Le reste de `/opt/boutique` se recrée par un déploiement.
+- **Déroulement :** à 22 h 30 UTC, un minuteur systemd de Luxembourg (`boutique-sauvegarde.timer`) lance `sauvegarde.sh` dans le dossier de la boutique. Il exporte la base dans `Sauvegarde/Base`, puis lance le conteneur `restic` de la pile, qui lit l’export et les fichiers en lecture seule. Un export raté ne remplace jamais le précédent. L’heure laisse la copie finir avant l’instantané de Bruxelles vers Google Drive (1 h 30, heure de Paris), en hiver comme en été.
+- **Envoi :** restic chiffre les données sur Luxembourg avec son propre mot de passe, puis les envoie à `https://sauvegardes.bruxelles.anneraud.fr/luxembourg/boutique/`, par le VPN. Sur Bruxelles, rclone (`rclone serve restic --append-only --private-repos`) refuse toute suppression, sauf les verrous d’une exécution interrompue, et ne montre à Luxembourg que les dépôts sous `/luxembourg/`. La route n’accepte que le réseau local et le VPN.
+- **Copies suivantes :** le dépôt est dans `Applications_chiffrees/Depot_sauvegardes` sur Bruxelles. Il suit donc ce jeu de données : instantanés ZFS, réplications vers Paris et Pristina, et copie chiffrée vers Google Drive.
+- **Historique :** Luxembourg ne peut pas oublier d’anciens instantanés, donc le dépôt garde tout l’historique. Les exports SQL se dédupliquent d’une nuit à l’autre ; le dépôt ne grossit que des nouvelles données. Le tri des anciens instantanés, s’il devient utile, se fait à la main depuis Bruxelles (voir ci-dessous).
+- **Vérification et supervision :** le dimanche, restic relit 5 % du dépôt. Chaque passage écrit son résultat pour `node_exporter`, avec l’étiquette `sauvegarde="boutique"`. Les alertes de Vigie « Backup failed » et « Backup stale » (plus de 36 heures) s’appliquent à cette sauvegarde comme à celle de Google Drive (voir [Supervision](supervision.md#alertes)). Les journaux sont dans `Sauvegarde/logs/` du dossier de la boutique.
+
+### Mise en place {#boutique-mise-en-place}
+
+Une fois :
+
+1. **Coffres :** `depot_sauvegardes_password` dans `vault/depot_sauvegardes/vault.yml` (`openssl rand -hex 32`, lettres et chiffres seulement), lu par les deux playbooks, et `boutique_restic_password` dans `vault/boutique/vault.yml` (`openssl rand -base64 32`). **Garder une copie de `boutique_restic_password` hors de Luxembourg et de Bruxelles** : sans lui, le dépôt est illisible.
+2. **Déploiement**, dans l’ordre : `mise deploy services/depot_sauvegardes/deploy.yml` (Bruxelles), `mise deploy services/boutique/deploy.yml` (Luxembourg, crée le minuteur) et `mise deploy services/vigie/deploy.yml` (alertes). Le premier passage crée le dépôt.
+
+### Exploitation {#boutique-exploitation}
+
+Sur Luxembourg, pour lancer un passage sans attendre la nuit, puis le suivre :
+
+```bash
+sudo systemctl start boutique-sauvegarde.service
+sudo sh -c 'tail -n 20 /opt/boutique/Sauvegarde/logs/*.log'
+```
+
+Pour lister ou restaurer depuis Luxembourg (le conteneur `restic` lit son dépôt et ses mots de passe dans le `.env` de la pile) :
+
+```bash
+sudo docker compose -f /opt/boutique/compose.yml run --rm restic snapshots
+sudo docker compose -f /opt/boutique/compose.yml run --rm -v /opt/boutique/Restauration:/restore \
+  restic restore latest --include /source/Base --target /restore
+```
+
+Dans le dépôt, les chemins sont `/source/Base/boutique.sql`, `/source/Assets`, `/source/Assets_originals`, `/source/Invoices` et `/source/Labels`. L’export se recharge dans une base vide avec `psql -U boutique -d boutique < boutique.sql`.
+
+Sans Luxembourg, restic lit le même dépôt directement sur Bruxelles, avec `boutique_restic_password` : `sudo docker run --rm -it -v /mnt/Donnees/Applications_chiffrees/Depot_sauvegardes/Depots/luxembourg/boutique:/depot restic/restic:0.20.0 -r /depot snapshots`. C’est aussi depuis Bruxelles que l’on peut trier l’historique (`forget --prune`), avec le dépôt monté en écriture.
+
 ## ♻️ Reprise et restauration {#restauration}
 
 Les réplications de Bruxelles vers Paris et Pristina sont déclenchées par des tâches de réplication TrueNAS. Un minuteur systemd les déclenche sur les deux hôtes toutes les 12 heures. Cette automatisation déclenche la réplication ; elle ne remplace pas une procédure de restauration testée.
@@ -119,6 +159,7 @@ Les restaurations doivent être testées périodiquement. Ce dépôt ne consigne
 | Luxembourg            | Automatique           | Géré par l’infrastructure OCI                |
 | Hetzner storage box   | Automatique           | Géré par l’infrastructure Hetzner            |
 | Google Drive          | Chaque semaine        | `restic check` : relecture de 2 % du dépôt   |
+| Dépôt de la boutique  | Chaque semaine        | `restic check` : relecture de 5 % du dépôt   |
 
 ---
 
